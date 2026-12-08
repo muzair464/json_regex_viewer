@@ -19,7 +19,7 @@ export function sortJsonKeys(value: unknown): unknown {
 }
 
 /**
- * Computes total key/element count and maximum nesting depth of a parsed JSON value.
+ * Computes total key count and maximum container nesting depth of a parsed JSON value.
  */
 export function computeJsonStats(value: unknown): { keys: number; depth: number } {
   let keys = 0;
@@ -28,8 +28,10 @@ export function computeJsonStats(value: unknown): { keys: number; depth: number 
     if (Array.isArray(node)) {
       let maxDepth = currentDepth;
       for (const item of node) {
-        const d = walk(item, currentDepth + 1);
-        if (d > maxDepth) maxDepth = d;
+        if (item !== null && typeof item === 'object') {
+          const d = walk(item, currentDepth + 1);
+          if (d > maxDepth) maxDepth = d;
+        }
       }
       return maxDepth;
     }
@@ -38,8 +40,10 @@ export function computeJsonStats(value: unknown): { keys: number; depth: number 
       keys += entries.length;
       let maxDepth = currentDepth;
       for (const [, v] of entries) {
-        const d = walk(v, currentDepth + 1);
-        if (d > maxDepth) maxDepth = d;
+        if (v !== null && typeof v === 'object') {
+          const d = walk(v, currentDepth + 1);
+          if (d > maxDepth) maxDepth = d;
+        }
       }
       return maxDepth;
     }
@@ -70,13 +74,166 @@ export function offsetToLineColumn(text: string, offset: number): { line: number
 }
 
 /**
- * Extracts 1-based line and column numbers from browser JSON.parse SyntaxError messages.
+ * Deterministic lightweight JSON scanner to locate the first syntax error offset
+ * when the runtime's JSON.parse SyntaxError omits position/line metadata (e.g. modern V8).
+ */
+function findJsonErrorOffset(input: string): number {
+  let i = 0;
+  const len = input.length;
+
+  const skipWs = () => {
+    while (i < len) {
+      const ch = input.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        i++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const parseString = (): boolean => {
+    if (input[i] !== '"') return false;
+    i++;
+    while (i < len) {
+      const ch = input.charCodeAt(i);
+      if (ch === 34) {
+        i++;
+        return true;
+      }
+      if (ch === 92) {
+        i++;
+        if (i >= len) return false;
+        const esc = input[i];
+        if (esc === 'u') {
+          i++;
+          for (let h = 0; h < 4; h++) {
+            if (i >= len || !/[0-9a-fA-F]/.test(input[i])) return false;
+            i++;
+          }
+          continue;
+        }
+        if (!'"\\/bfnrt'.includes(esc)) return false;
+        i++;
+        continue;
+      }
+      if (ch < 0x20) return false;
+      i++;
+    }
+    return false;
+  };
+
+  const parseNumber = (): boolean => {
+    const start = i;
+    if (input[i] === '-') i++;
+    if (i >= len) return false;
+    if (input[i] === '0') {
+      i++;
+    } else if (input[i] >= '1' && input[i] <= '9') {
+      while (i < len && input[i] >= '0' && input[i] <= '9') i++;
+    } else {
+      i = start;
+      return false;
+    }
+    if (input[i] === '.') {
+      i++;
+      if (i >= len || input[i] < '0' || input[i] > '9') return false;
+      while (i < len && input[i] >= '0' && input[i] <= '9') i++;
+    }
+    if (input[i] === 'e' || input[i] === 'E') {
+      i++;
+      if (input[i] === '+' || input[i] === '-') i++;
+      if (i >= len || input[i] < '0' || input[i] > '9') return false;
+      while (i < len && input[i] >= '0' && input[i] <= '9') i++;
+    }
+    return true;
+  };
+
+  const parseValue = (): boolean => {
+    skipWs();
+    if (i >= len) return false;
+    const ch = input[i];
+    if (ch === '"') return parseString();
+    if (ch === '{') {
+      i++;
+      skipWs();
+      if (input[i] === '}') {
+        i++;
+        return true;
+      }
+      while (true) {
+        skipWs();
+        if (!parseString()) return false;
+        skipWs();
+        if (input[i] !== ':') return false;
+        i++;
+        if (!parseValue()) return false;
+        skipWs();
+        if (input[i] === ',') {
+          i++;
+          continue;
+        }
+        if (input[i] === '}') {
+          i++;
+          return true;
+        }
+        return false;
+      }
+    }
+    if (ch === '[') {
+      i++;
+      skipWs();
+      if (input[i] === ']') {
+        i++;
+        return true;
+      }
+      while (true) {
+        if (!parseValue()) return false;
+        skipWs();
+        if (input[i] === ',') {
+          i++;
+          continue;
+        }
+        if (input[i] === ']') {
+          i++;
+          return true;
+        }
+        return false;
+      }
+    }
+    if (input.startsWith('true', i)) {
+      i += 4;
+      return true;
+    }
+    if (input.startsWith('false', i)) {
+      i += 5;
+      return true;
+    }
+    if (input.startsWith('null', i)) {
+      i += 4;
+      return true;
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      return parseNumber();
+    }
+    return false;
+  };
+
+  if (!parseValue()) {
+    return i;
+  }
+  skipWs();
+  return i;
+}
+
+/**
+ * Extracts 1-based line and column numbers from JSON.parse SyntaxError messages,
+ * falling back to our deterministic scanner when runtimes omit line/column details.
  */
 export function extractJsonErrorPosition(
   message: string,
   input: string,
 ): { line?: number; column?: number } {
-  // Modern V8 / Chromium format: "... at line 3 column 12" or "(line 3 column 12)"
   const lineColMatch = /line\s+(\d+)\s+column\s+(\d+)/i.exec(message);
   if (lineColMatch) {
     return {
@@ -85,18 +242,13 @@ export function extractJsonErrorPosition(
     };
   }
 
-  // Older V8 format: "... at position 42"
   const posMatch = /position\s+(\d+)/i.exec(message);
   if (posMatch) {
     return offsetToLineColumn(input, Number(posMatch[1]));
   }
 
-  // Unexpected end of JSON input -> point to end of input
-  if (/unexpected end/i.test(message)) {
-    return offsetToLineColumn(input, input.length);
-  }
-
-  return {};
+  const scannedOffset = findJsonErrorOffset(input);
+  return offsetToLineColumn(input, scannedOffset);
 }
 
 /**

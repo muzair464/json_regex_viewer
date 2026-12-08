@@ -84,7 +84,7 @@ export function executeRegexSync(params: Omit<RegexWorkerRequest, 'requestId'>):
       let groupName: string | undefined;
 
       if (namedEntries.length > 0 && hasIndices && m.indices?.groups) {
-        for (const [n, nRange] of namedEntries) {
+        for (const [n] of namedEntries) {
           const indicesRange = m.indices.groups[n];
           if (
             indicesRange &&
